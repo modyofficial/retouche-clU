@@ -1,0 +1,131 @@
+/* ===== History buttons (undo/redo) : glass squares ===== */
+.history-button {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--stroke);
+  background: var(--panel);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-radius: var(--r-sm);
+  color: #b9b9c1;
+  transition: color .18s ease, border-color .18s ease;
+}
+.history-button:hover:not(:disabled) { color: #fff; border-color: var(--stroke-bright) }
+.history-button:disabled { opacity: .35; cursor: default }
+
+/* ===== Floating bottom action chips ===== */
+.bottom-actions { display: flex; align-items: center; gap: 8px }
+.layers {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 36px;
+  min-width: 36px;
+  padding: 0 13px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--stroke);
+  background: rgba(255, 255, 255, .05);
+  color: #c9c9cf;
+  font-size: 9.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color .18s ease, background .18s ease, border-color .18s ease;
+}
+.layers:hover:not(:disabled) { color: #fff; border-color: var(--stroke-bright) }
+.layers.active {
+  color: #ffa8dc;
+  background: rgba(255, 79, 174, .15);
+  border-color: rgba(255, 79, 174, .5);
+  box-shadow: 0 0 16px rgba(255, 79, 174, .2);
+}
+.layers:disabled { opacity: .45; cursor: default }
+
+/* ===== Layers panel : deep glass card ===== */
+.layers-panel {
+  position: absolute;
+  z-index: 7;
+  right: 18px;
+  bottom: 78px;
+  width: min(290px, calc(100vw - 36px));
+  padding: 14px 14px 8px;
+  background: rgba(10, 10, 13, .9);
+  border: 1px solid rgba(255, 255, 255, .1);
+  border-radius: var(--r-lg);
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .8), inset 0 1px 0 rgba(255, 255, 255, .06);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+}
+.layers-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
+  font-size: 12px;
+}
+.layers-panel-head button {
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, .07);
+  color: #c6c6cc;
+  font-size: 17px;
+  line-height: 1;
+  transition: background .18s ease, color .18s ease;
+}
+.layers-panel-head button:hover { background: rgba(255, 255, 255, .14); color: #fff }
+.layer-row {
+  height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, .05);
+  color: #d9d8de;
+  font-size: 10.5px;
+  padding-inline: 2px;
+}
+.layer-row:last-child { border-bottom: 0 }
+.layer-dot { width: 9px; height: 9px; border-radius: 4px; background: var(--grad); box-shadow: 0 0 8px var(--glow-pink); flex: none }
+.layer-row > span:nth-child(2) { flex: 1 }
+.layer-row button {
+  width: 28px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  color: #ff8fce;
+  border-radius: 8px;
+  transition: background .18s ease, color .18s ease;
+}
+.layer-row button:hover { background: rgba(255, 255, 255, .08) }
+.layer-row button[aria-pressed=false] { color: #5f5f68 }
+
+@media (max-width: 760px) {
+  .bottom-actions { gap: 6px }
+  /* keep controls reachable on phones — icon-only pills instead of hiding them */
+  .layers span { display: none }
+  .layers { padding: 0; width: 38px; height: 38px }
+  .layers-panel { right: 10px; bottom: 64px; width: calc(100vw - 20px) }
+  .layers-panel-head { font-size: 11px }
+  .history-button { width: 29px; height: 29px }
+  .canvas-actions { gap: 4px }
+  .tool-button { padding: 0 }
+}
+.menu-btn, .drawer-backdrop { display: none }
+@media (max-width: 760px) {
+  .menu-btn { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: var(--panel-strong); border: 1px solid var(--stroke-bright) }
+  .format-select, .canvas-actions .in-drawer, .canvas-actions .toolbar-sep, .crumb { display: none }
+  .canvas-toolbar { justify-content: center }
+  .tool-button, .history-button { width: 38px; height: 38px; border-radius: 50% }
+  .drawer-backdrop { display: block; position: fixed; inset: 0; z-index: 30; background: rgba(0,0,0,.55) }
+  .drawer { position: absolute; top: 0; bottom: 0; right: 0; width: min(280px, 80vw); padding: calc(16px + var(--safe-area-inset-top, env(safe-area-inset-top, 0px))) 14px 16px; display: flex; flex-direction: column; gap: 10px; background: #101015; border-left: 1px solid var(--stroke-bright) }
+  .drawer-head { display: flex; justify-content: space-between; align-items: center }
+  .drawer-head button { width: 36px; height: 36px; font-size: 22px }
+  .drawer > button, .drawer label { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 16px; border-radius: 999px; background: var(--panel); border: 1px solid var(--stroke); font-size: 13px }
+  .drawer > button:disabled { opacity: .4 }
+  .drawer select { margin-inline-start: auto; background: #101015; color: #fff; border: 0 }
+}
