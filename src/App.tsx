@@ -1,13 +1,18 @@
+import { motion } from 'motion/react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Aperture, ArrowDownToLine, Brush, Check, ChevronDown, Eye, Film, Focus, ImagePlus, Layers2, Maximize, Menu, Minus, Moon, Palette, Plus, Redo2, RotateCcw, Sparkles, Sun, Undo2, WandSparkles } from 'lucide-react'
 import { FaceLandmarker, FilesetResolver, type NormalizedLandmark } from '@mediapipe/tasks-vision'
 import { Capacitor } from '@capacitor/core'
+import { Haptics, ImpactStyle } from '@capacitor/haptics'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { Share } from '@capacitor/share'
+import { App as NativeApp } from '@capacitor/app'
 import { Media } from '@capacitor-community/media'
+import { healPatch } from './heal'
+import { applyFaceTools } from './faceTools'
 import { analyzeScene, applyLensBlur, type Scene } from './lensBlur'
 
-type Tab = 'portrait' | 'light' | 'color' | 'detail' | 'effects' | 'lens'
+type Tab = 'portrait' | 'light' | 'color' | 'detail' | 'effects' | 'lens' | 'shape'
 type Values = {
   smooth: number
   brightness: number
@@ -25,6 +30,12 @@ type Values = {
   blur: number
   aperture: number
   focus: number
+  eyeSize: number
+  slim: number
+  eyeLight: number
+  teeth: number
+  lips: number
+  lens: number
 }
 type Control = { key: keyof Values; label: string; hint: string; min: number; max: number }
 type Brushes = 'heal' | 'dodge' | 'burn' | 'smooth' | 'erase' | 'blurAdd' | 'blurErase'
@@ -63,30 +74,32 @@ type RenderState = {
   clarityKey: string
   clarityData: Uint8ClampedArray | null
   outData: ImageData | null
+  toneData?: Uint8ClampedArray
 }
 const createRenderState = (): RenderState => ({ compCanvas: null, compData: null, compDirty: true, lastClone: true, softCanvas: null, softKey: '', softData: null, halfCanvas: null, fullCanvas: null, clarityKey: '', clarityData: null, outData: null })
 const PREVIEW_EDGE = 1440
 
-const initial: Values = { smooth: 0, brightness: 0, contrast: 0, highlights: 0, shadows: 0, warmth: 0, tint: 0, vibrance: 0, saturation: 0, sharpness: 0, clarity: 0, vignette: 0, grain: 0, blur: 0, aperture: 70, focus: 100 }
+const initial: Values = { smooth: 0, brightness: 0, contrast: 0, highlights: 0, shadows: 0, warmth: 0, tint: 0, vibrance: 0, saturation: 0, sharpness: 0, clarity: 0, vignette: 0, grain: 0, blur: 0, aperture: 70, focus: 100, eyeSize: 0, slim: 0, eyeLight: 0, teeth: 0, lips: 0, lens: 0 }
 
 const sections: Record<Tab, { title: string; blurb: string; controls: Control[] }> = {
-  portrait: { title: 'رتوش البورتريه', blurb: 'حلّل الوجه لتنعيم البشرة بقناع دقيق', controls: [{ key: 'smooth', label: 'تنعيم البشرة', hint: 'تنعيم لطيف مع الحفاظ على التفاصيل', min: 0, max: 100 }] },
-  light: { title: 'الإضاءة', blurb: 'تحكم دقيق بنتيجة طبيعية', controls: [{ key: 'brightness', label: 'التعريض', hint: 'توازن سطوع الصورة', min: -100, max: 100 }, { key: 'contrast', label: 'التباين', hint: 'عمق وتفاصيل الإضاءة', min: -100, max: 100 }, { key: 'highlights', label: 'الإضاءات', hint: 'استعادة تفاصيل المناطق المضيئة', min: -100, max: 100 }, { key: 'shadows', label: 'الظلال', hint: 'فتح أو تعميق المناطق الغامقة', min: -100, max: 100 }] },
-  color: { title: 'الألوان', blurb: 'تحكم دقيق بنتيجة طبيعية', controls: [{ key: 'warmth', label: 'حرارة اللون', hint: 'من بارد إلى دافئ', min: -100, max: 100 }, { key: 'tint', label: 'صبغة اللون', hint: 'توازن الأخضر والماجنتا', min: -100, max: 100 }, { key: 'vibrance', label: 'الحيوية', hint: 'تشبع ذكي يحمي درجات البشرة', min: -100, max: 100 }, { key: 'saturation', label: 'التشبع', hint: 'قوة الألوان العامة', min: -100, max: 100 }] },
-  detail: { title: 'التفاصيل', blurb: 'تحكم دقيق بنتيجة طبيعية', controls: [{ key: 'sharpness', label: 'حدة التفاصيل', hint: 'إبراز التفاصيل الدقيقة', min: 0, max: 100 }, { key: 'clarity', label: 'الوضوح المحلي', hint: 'تباين موضعي يبرز الملامح', min: -100, max: 100 }] },
-  lens: { title: 'بلور العدسة', blurb: 'أول مرة محتاجة نت لتحميل موديل العمق', controls: [{ key: 'blur', label: 'قوة البلور', hint: 'خلفية ناعمة مع بوكيه', min: 0, max: 100 }, { key: 'aperture', label: 'فتحة العدسة', hint: 'أوسع = بلور أكتر', min: 0, max: 100 }, { key: 'focus', label: 'الفوكس', hint: 'من البعيد (0) للقريب (100)', min: 0, max: 100 }] },
-  effects: { title: 'التأثيرات', blurb: 'لمسة سينمائية احترافية', controls: [{ key: 'vignette', label: 'تظليل الأطراف', hint: 'فينييت يركّز العين على الوجه', min: 0, max: 100 }, { key: 'grain', label: 'حبيبات الفيلم', hint: 'ملمس فيلمي ناعم للصورة', min: 0, max: 100 }] },
+  portrait: { title: 'Portrait', blurb: 'حلّل الوجه لتنعيم البشرة بقناع دقيق', controls: [{ key: 'smooth', label: 'Smooth Skin', hint: 'تنعيم لطيف مع الحفاظ على Detail', min: 0, max: 100 }] },
+  light: { title: 'Light', blurb: 'تحكم دقيق بنتيجة طبيعية', controls: [{ key: 'brightness', label: 'Exposure', hint: 'توازن سطوع الصورة', min: -100, max: 100 }, { key: 'contrast', label: 'Contrast', hint: 'عمق وتفاصيل Light', min: -100, max: 100 }, { key: 'highlights', label: 'Highlights', hint: 'استعادة Detail المناطق المضيئة', min: -100, max: 100 }, { key: 'shadows', label: 'Shadows', hint: 'فتح أو تعميق المناطق الغامقة', min: -100, max: 100 }] },
+  color: { title: 'Color', blurb: 'تحكم دقيق بنتيجة طبيعية', controls: [{ key: 'warmth', label: 'Warmth', hint: 'من Cool إلى دافئ', min: -100, max: 100 }, { key: 'tint', label: 'Tint', hint: 'توازن الأخضر والماجنتا', min: -100, max: 100 }, { key: 'vibrance', label: 'Vibrance', hint: 'تشبع ذكي يحمي درجات البشرة', min: -100, max: 100 }, { key: 'saturation', label: 'Saturation', hint: 'قوة Color العامة', min: -100, max: 100 }] },
+  detail: { title: 'Detail', blurb: 'تحكم دقيق بنتيجة طبيعية', controls: [{ key: 'sharpness', label: 'Sharpness', hint: 'إبراز Detail الدقيقة', min: 0, max: 100 }, { key: 'clarity', label: 'Clarity', hint: 'تباين موضعي يبرز Shape', min: -100, max: 100 }] },
+  lens: { title: 'Lens Blur', blurb: 'المس أي حاجة في الصورة عشان تخليها في Focus (أول مرة محتاجة نت)', controls: [{ key: 'blur', label: 'Blur', hint: 'خلفية ناعمة مع بوكيه', min: 0, max: 100 }, { key: 'aperture', label: 'Aperture', hint: 'أوسع = بلور أكتر', min: 0, max: 100 }, { key: 'focus', label: 'Focus', hint: 'من البعيد (0) للقريب (100)', min: 0, max: 100 }] },
+  shape: { title: 'Shape', blurb: 'تلقائي على الوجه من غير فرشة', controls: [{ key: 'eyeSize', label: 'Eye Size', hint: 'تكبير طبيعي للعينين', min: 0, max: 100 }, { key: 'slim', label: 'Slim Face', hint: 'تحديد خط الفك', min: 0, max: 100 }, { key: 'eyeLight', label: 'Eye Light', hint: 'Light وتباين للعين', min: 0, max: 100 }, { key: 'teeth', label: 'Teeth', hint: 'يشيل الاصفرار', min: 0, max: 100 }, { key: 'lips', label: 'Lips', hint: 'تقوية اللون الطبيعي', min: 0, max: 100 }] },
+  effects: { title: 'Effects', blurb: 'لمسة سينمائية احترافية', controls: [{ key: 'vignette', label: 'Vignette', hint: 'فينييت يركّز العين على الوجه', min: 0, max: 100 }, { key: 'grain', label: 'Grain', hint: 'ملمس فيلمي ناعم للصورة', min: 0, max: 100 }] },
 }
 
 const PRESETS: PresetDef[] = [
-  { id: 'original', label: 'أصلي', values: {} },
-  { id: 'soft', label: 'بورتريه ناعم', values: { brightness: 3, contrast: 6, highlights: -8, shadows: 10, warmth: 6, vibrance: 8, sharpness: 12, clarity: 4 } },
-  { id: 'studio', label: 'استوديو', values: { brightness: 7, contrast: 10, highlights: -6, shadows: 8, warmth: 4, vibrance: 10, sharpness: 14, clarity: 8, vignette: 12 } },
-  { id: 'cinema', label: 'سينمائي دافئ', values: { brightness: -2, contrast: 18, highlights: -18, shadows: 12, warmth: 22, tint: 3, vibrance: 10, saturation: -6, sharpness: 10, clarity: 8, vignette: 24, grain: 12 } },
-  { id: 'cool', label: 'بارد', values: { contrast: 12, highlights: -8, shadows: 10, warmth: -18, tint: -4, vibrance: 8, saturation: -6, sharpness: 10, clarity: 6, vignette: 16 } },
-  { id: 'film', label: 'فيلم', values: { contrast: 12, highlights: -12, shadows: 16, warmth: 10, vibrance: 6, saturation: -10, sharpness: 8, clarity: 4, vignette: 28, grain: 22 } },
-  { id: 'bw', label: 'أبيض وأسود', values: { contrast: 20, highlights: -10, shadows: 8, saturation: -100, sharpness: 12, clarity: 12, vignette: 18, grain: 8 } },
-  { id: 'dramatic', label: 'درامي', values: { contrast: 26, highlights: -22, shadows: -10, warmth: 4, vibrance: 6, saturation: -6, sharpness: 14, clarity: 18, vignette: 30 } },
+  { id: 'original', label: 'Original', values: {} },
+  { id: 'soft', label: 'Soft', values: { brightness: 3, contrast: 6, highlights: -8, shadows: 10, warmth: 6, vibrance: 8, sharpness: 12, clarity: 4 } },
+  { id: 'studio', label: 'Studio', values: { brightness: 7, contrast: 10, highlights: -6, shadows: 8, warmth: 4, vibrance: 10, sharpness: 14, clarity: 8, vignette: 12 } },
+  { id: 'cinema', label: 'Cinema', values: { brightness: -2, contrast: 18, highlights: -18, shadows: 12, warmth: 22, tint: 3, vibrance: 10, saturation: -6, sharpness: 10, clarity: 8, vignette: 24, grain: 12 } },
+  { id: 'cool', label: 'Cool', values: { contrast: 12, highlights: -8, shadows: 10, warmth: -18, tint: -4, vibrance: 8, saturation: -6, sharpness: 10, clarity: 6, vignette: 16 } },
+  { id: 'film', label: 'Film', values: { contrast: 12, highlights: -12, shadows: 16, warmth: 10, vibrance: 6, saturation: -10, sharpness: 8, clarity: 4, vignette: 28, grain: 22 } },
+  { id: 'bw', label: 'Mono', values: { contrast: 20, highlights: -10, shadows: 8, saturation: -100, sharpness: 12, clarity: 12, vignette: 18, grain: 8 } },
+  { id: 'dramatic', label: 'Drama', values: { contrast: 26, highlights: -22, shadows: -10, warmth: 4, vibrance: 6, saturation: -6, sharpness: 14, clarity: 18, vignette: 30 } },
 ]
 
 const NOISE = (() => {
@@ -102,7 +115,8 @@ const srcH = (img: SourceImage) => img instanceof HTMLCanvasElement ? img.height
 // robust detection: direct -> contrast-boosted -> rotated 90/180/270 (handles sideways phone shots & low light)
 const findFacePoints = (lm: FaceLandmarker, img: SourceImage): NormalizedLandmark[] | null => {
   const w = srcW(img), h = srcH(img)
-  const direct = lm.detect(img).faceLandmarks[0]
+  const area = (f: NormalizedLandmark[]) => Math.abs((f[454].x - f[234].x) * (f[152].y - f[10].y))
+  const direct = [...lm.detect(img).faceLandmarks].sort((a, b) => area(b) - area(a))[0]
   if (direct) return direct
   const scale = Math.min(1, 1024 / Math.max(w, h))
   const cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale))
@@ -203,6 +217,33 @@ const buildSmartMask = (img: SourceImage): Uint8Array => {
   return alpha
 }
 
+// يدور حوالين العيب على أقرب رقعة شبه الجلد المحيط بيه
+const findHealSource = (img: SourceImage, x: number, y: number, r: number) => {
+  const size = 96, span = r * 9, k = size / span
+  const c = document.createElement('canvas'); c.width = c.height = size
+  const g = c.getContext('2d', { willReadFrequently: true })!
+  g.drawImage(img, x - span / 2, y - span / 2, span, span, 0, 0, size, size)
+  const d = g.getImageData(0, 0, size, size).data
+  const px = (ix: number, iy: number) => (Math.round(iy) * size + Math.round(ix)) * 4
+  const mid = size / 2, rr = r * k
+  let best = { score: Infinity, dx: -2.2 * r, dy: 0 }
+  for (const dist of [2.2, 3]) for (let i = 0; i < 16; i++) {
+    const an = i * Math.PI / 8, dx = Math.cos(an) * dist * r, dy = Math.sin(an) * dist * r
+    const sx = x + dx, sy = y + dy
+    if (sx < r || sy < r || sx > srcW(img) - r || sy > srcH(img) - r) continue
+    let score = 0
+    for (let j = 0; j < 24; j++) for (const ring of [.5, 1.2]) {
+      const b = j * Math.PI / 12, ox = Math.cos(b) * rr * ring, oy = Math.sin(b) * rr * ring
+      // الحلقة الداخلية تقيس نعومة الرقعة، والخارجية تطابقها مع الجلد حوالين العيب
+      const s = px(mid + dx * k + ox, mid + dy * k + oy), t = ring > 1 ? px(mid + ox, mid + oy) : px(mid + dx * k, mid + dy * k)
+      for (let n = 0; n < 3; n++) score += (d[s + n] - d[t + n]) ** 2
+    }
+    if (score < best.score) best = { score, dx, dy }
+  }
+  return { sourceX: x + best.dx - r, sourceY: y + best.dy - r }
+}
+const tap = () => { Haptics.impact({ style: ImpactStyle.Light }).catch(() => undefined) }
+
 export default function App() {
   const canvas = useRef<HTMLCanvasElement>(null), input = useRef<HTMLInputElement>(null), imageRef = useRef<SourceImage | null>(null)
   const loadSeq = useRef(0), analyzing = useRef(false), analyzeRef = useRef<() => void>(() => {})
@@ -212,6 +253,8 @@ export default function App() {
   const rafRef = useRef(0), histRef = useRef<HTMLCanvasElement>(null), histBins = useRef(new Uint32Array(64))
   const [fileName, setFileName] = useState(''), [values, setValues] = useState(initial), [tab, setTab] = useState<Tab>('portrait'), [before, setBefore] = useState(false), [tool, setTool] = useState<'adjust' | Brushes>('adjust'), [brushSize, setBrushSize] = useState(22), [brushStrength, setBrushStrength] = useState(25), [format, setFormat] = useState<'jpeg' | 'png'>('jpeg'), [busy, setBusy] = useState(false), [analysis, setAnalysis] = useState<'idle' | 'loading' | 'ready' | 'smart' | 'none' | 'error'>('idle'), [historyVersion, setHistoryVersion] = useState(0), [layerPanelOpen, setLayerPanelOpen] = useState(false), [layerEnabled, setLayerEnabled] = useState({ adjustments: true, clone: true, dodge: true, burn: true }), [toast, setToast] = useState(''), [menuOpen, setMenuOpen] = useState(false), [preset, setPreset] = useState('original'), [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null)
   const [thumb, setThumb] = useState('')
+  const [activeKey, setActiveKey] = useState<keyof Values>('smooth')
+  const facePoints = useRef<NormalizedLandmark[] | null>(null)
   const [softness, setSoftness] = useState(80), [sceneVersion, setSceneVersion] = useState(0)
   const layerEnabledRef = useRef(layerEnabled)
   layerEnabledRef.current = layerEnabled
@@ -359,6 +402,9 @@ export default function App() {
         sctx.filter = `blur(${radius.toFixed(2)}px)`; sctx.drawImage(img, 0, 0, w, h); sctx.filter = 'none'
         soft = sctx.getImageData(0, 0, w, h).data
         st.softKey = key; st.softData = soft
+        // frequency separation: a wide blur carries tone, pixel minus soft carries pores
+        sctx.clearRect(0, 0, w, h); sctx.filter = `blur(${(radius * 3).toFixed(2)}px)`; sctx.drawImage(img, 0, 0, w, h); sctx.filter = 'none'
+        st.toneData = sctx.getImageData(0, 0, w, h).data
       }
     }
     let clarity: Uint8ClampedArray | null = null
@@ -431,16 +477,17 @@ export default function App() {
           const mp = xmap ? rowBase + xmap[x] : p
           if (dodgeMap) { const dv = dodgeMap[mp]; if (dv) { const k = dv * (0.48 / 255); r += (255 - r) * k; g += (255 - g) * k; b += (255 - b) * k } }
           if (burnMap) { const bv = burnMap[mp]; if (bv) { const k = 1 - bv * (0.42 / 255); r *= k; g *= k; b *= k } }
-          if (smoothOn && softData) {
+          const tone = st.toneData
+          if (smoothOn && softData && tone) {
             const hand = smoothMap ? smoothMap[mp] / 255 : 0, auto = face ? face[mp] / 255 * smoothAmt : 0
             const m = Math.max(auto, hand * .85)
             if (m > 0.004) {
-              const dr = d[i] - softData[i], dg = d[i + 1] - softData[i + 1], db = d[i + 2] - softData[i + 2]
+              const dr = tone[i] - softData[i], dg = tone[i + 1] - softData[i + 1], db = tone[i + 2] - softData[i + 2]
               const edge = Math.max(Math.abs(dr), Math.abs(dg), Math.abs(db))
               if (edge < edgeRange) {
                 const rw = 1 - edge / edgeRange
                 const k = m * rw
-                r += (softData[i] - r) * k; g += (softData[i + 1] - g) * k; b += (softData[i + 2] - b) * k
+                r += dr * k; g += dg * k; b += db * k
               }
             }
           }
@@ -481,7 +528,8 @@ export default function App() {
       }
     }
     ctx.putImageData(out, 0, 0)
-    if (scene.current) applyLensBlur(dst, scene.current, a.blur, a.aperture, a.focus, maps.current?.blurAdd ?? null, maps.current?.blurErase ?? null, fw, fh)
+    if (scene.current) applyLensBlur(dst, scene.current, a.blur, a.aperture, a.focus, maps.current?.blurAdd ?? null, maps.current?.blurErase ?? null, fw, fh, a.lens)
+    applyFaceTools(dst, facePoints.current, a)
     if (withHist) drawHistogram(d, w * h)
   }, [drawHistogram])
 
@@ -504,7 +552,7 @@ export default function App() {
     const img = imageRef.current
     if (!(img instanceof HTMLCanvasElement) || !values.blur || scene.current || sceneBusy.current) return
     sceneBusy.current = true; notify('بنحلل العمق… أول مرة محتاجة نت')
-    analyzeScene(img).then(sc => { if (imageRef.current !== img) return; scene.current = sc; if (sc.subject >= 0) setValues(v => ({ ...v, focus: Math.round(sc.subject * 100) })); setSceneVersion(n => n + 1); notify('البلور جاهز') })
+    analyzeScene(img).then(sc => { if (imageRef.current !== img) return; scene.current = sc; if (sc.subject >= 0) setValues(v => ({ ...v, focus: Math.round(sc.subject * 100) })); setSceneVersion(n => n + 1); notify('Blur ready') })
       .catch(e => { console.error(e); notify('تعذر تحميل موديل البلور — اتأكد من النت') }).finally(() => { sceneBusy.current = false })
   }, [values.blur, fileName])
   useEffect(() => () => { if (rafRef.current) cancelAnimationFrame(rafRef.current) }, [])
@@ -514,12 +562,13 @@ export default function App() {
     const stage = stageRef.current; if (!stage) return
     const pts = new Map<number, { x: number; y: number }>()
     let pinchPrev = 0
+    let mid = { x: 0, y: 0 }
     let panFrom: { px: number; py: number; tx: number; ty: number } | null = null
     const onWheel = (e: WheelEvent) => { if (!imageRef.current) return; e.preventDefault(); zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY) }
-    const onDblClick = (e: MouseEvent) => { if (!imageRef.current || (e.target as HTMLElement).closest('button')) return; if (view.current.k > 1.05) fitView(); else zoomAt(2.6 / view.current.k, e.clientX, e.clientY) }
+    const onDblClick = (e: MouseEvent) => { if (!imageRef.current || toolRef.current !== 'adjust' || (e.target as HTMLElement).closest('button')) return; if (view.current.k > 1.05) fitView(); else zoomAt(2.6 / view.current.k, e.clientX, e.clientY) }
     const down = (e: PointerEvent) => {
       pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
-      if (pts.size === 2) { const [a, b] = [...pts.values()]; pinchPrev = Math.hypot(a.x - b.x, a.y - b.y) || 1; panFrom = null }
+      if (pts.size === 2) { const [a, b] = [...pts.values()]; pinchPrev = Math.hypot(a.x - b.x, a.y - b.y) || 1; mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; panFrom = null }
       else if (pts.size === 1 && toolRef.current === 'adjust' && view.current.k > 1) panFrom = { px: e.clientX, py: e.clientY, tx: view.current.tx, ty: view.current.ty }
     }
     const move = (e: PointerEvent) => {
@@ -527,7 +576,9 @@ export default function App() {
       pts.set(e.pointerId, { x: e.clientX, y: e.clientY })
       if (pinchPrev && pts.size >= 2) {
         const a = [...pts.values()]; const d = Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1
-        zoomAt(d / pinchPrev, (a[0].x + a[1].x) / 2, (a[0].y + a[1].y) / 2); pinchPrev = d
+        const mx = (a[0].x + a[1].x) / 2, my = (a[0].y + a[1].y) / 2
+        view.current.tx += mx - mid.x; view.current.ty += my - mid.y; mid = { x: mx, y: my }
+        zoomAt(d / pinchPrev, mx, my); clampView(view.current); applyView(); pinchPrev = d
       } else if (panFrom) { view.current.tx = panFrom.tx + (e.clientX - panFrom.px); view.current.ty = panFrom.ty + (e.clientY - panFrom.py); clampView(view.current); applyView() }
     }
     const up = (e: PointerEvent) => { pts.delete(e.pointerId); if (pts.size < 2) pinchPrev = 0; if (pts.size === 0) panFrom = null }
@@ -640,7 +691,7 @@ export default function App() {
       }
       if (token !== loadSeq.current) return
       const source = decoded.source, w = decoded.w, h = decoded.h
-      imageRef.current = source; faceMask.current = null
+      imageRef.current = source; faceMask.current = null; facePoints.current = null
       const layer = document.createElement('canvas'); layer.width = w; layer.height = h; retouchLayer.current = layer
       maps.current = makeMaps(w * h); scene.current = null
       dabs.current = []; activeDabs.current = []; history.current = [{ values: initial, dabs: [] }]; historyIndex.current = 0
@@ -686,7 +737,7 @@ export default function App() {
         const vision = await FilesetResolver.forVisionTasks('/vision/wasm')
         landmarker.current = await FaceLandmarker.createFromOptions(vision, {
           baseOptions: { modelAssetPath: '/vision/face_landmarker.task', delegate: 'CPU' },
-          runningMode: 'IMAGE', numFaces: 1,
+          runningMode: 'IMAGE', numFaces: 5,
           minFaceDetectionConfidence: 0.2, minFacePresenceConfidence: 0.2, minTrackingConfidence: 0.2,
         })
       }
@@ -695,7 +746,7 @@ export default function App() {
       try { points = findFacePoints(landmarker.current, img) } catch (e) { console.warn('landmark pass failed', e) }
       if (imageRef.current !== img) return
       if (points) {
-        faceMask.current = buildFaceMask(points, srcW(img), srcH(img))
+        facePoints.current = points; faceMask.current = buildFaceMask(points, srcW(img), srcH(img))
         setAnalysis('ready'); renderNow(values, false)
       } else {
         // no face found: never leave the user stuck — smart skin-tone mask keeps smoothing available
@@ -759,9 +810,10 @@ export default function App() {
     const img = imageRef.current, layer = retouchLayer.current, c = canvas.current
     if (!img || !layer || !c) return
     if (dab.tool === 'heal') {
-      const stamp = (target: HTMLCanvasElement, source: CanvasImageSource) => { const ctx = target.getContext('2d')!; ctx.save(); ctx.beginPath(); ctx.arc(dab.x, dab.y, dab.radius, 0, Math.PI * 2); ctx.clip(); ctx.drawImage(source, dab.sourceX, dab.sourceY, dab.radius * 2, dab.radius * 2, dab.x - dab.radius, dab.y - dab.radius, dab.radius * 2, dab.radius * 2); ctx.restore() }
-      stamp(layer, img)
-      if (live) { const ctx = c.getContext('2d'); if (!ctx) return; ctx.save(); ctx.scale(c.width / (srcW(img) || c.width), c.height / (srcH(img) || c.height)); stamp(c, c); ctx.restore() }
+      const patch = healPatch(img, dab.sourceX, dab.sourceY, dab.x - dab.radius, dab.y - dab.radius, dab.radius)
+      const stamp = (target: HTMLCanvasElement) => target.getContext('2d')!.drawImage(patch, dab.x - dab.radius, dab.y - dab.radius)
+      stamp(layer)
+      if (live) { const ctx = c.getContext('2d'); if (!ctx) return; ctx.save(); ctx.scale(c.width / (srcW(img) || c.width), c.height / (srcH(img) || c.height)); stamp(c); ctx.restore() }
       return
     }
     if (!maps.current) return
@@ -774,8 +826,43 @@ export default function App() {
     if (tool === 'adjust' || !c || !img) return
     const fw = srcW(img), fh = srcH(img)
     const rect = c.getBoundingClientRect(), x = (e.clientX - rect.left) * fw / rect.width, y = (e.clientY - rect.top) * fh / rect.height, radius = Math.max(1, brushSize * fw / rect.width)
-    const dab: BrushDab = { tool, x, y, radius, sourceX: Math.max(0, Math.min(fw - radius * 2, x - radius * 1.6)), sourceY: Math.max(0, Math.min(fh - radius * 2, y - radius * 1.6)), strength: brushStrength / 100 * (tool === 'dodge' || tool === 'burn' ? .15 : .6), soft: softness / 100 }
+    const from = tool === 'heal' ? findHealSource(img, x, y, radius) : { sourceX: 0, sourceY: 0 }
+    const dab: BrushDab = { tool, x, y, radius, ...from, strength: brushStrength / 100 * (tool === 'dodge' || tool === 'burn' ? .15 : .6), soft: softness / 100 }
     activeDabs.current.push(dab); applyDab(dab, true)
+  }
+  // الرسم يبدأ بعد حركة أو لمسة كاملة بصباع واحد؛ الصباعين للتكبير والتحريك فقط
+  const touches = useRef(new Set<number>()), stroke = useRef<{ id: number; x: number; y: number; on: boolean } | null>(null)
+  const paintAt = (clientX: number, clientY: number) => brushAt({ isPrimary: true, clientX, clientY } as React.PointerEvent<HTMLDivElement>)
+  const tapAt = useRef<{ x: number; y: number } | null>(null)
+  const cancelStroke = () => {
+    if (touches.current.size > 1) tapAt.current = null
+    const painted = activeDabs.current.length > 0
+    stroke.current = null; activeDabs.current = []
+    if (painted) restoreHistory(historyIndex.current)
+  }
+  const strokeDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    touches.current.add(e.pointerId)
+    if (touches.current.size > 1) return cancelStroke()
+    tapAt.current = { x: e.clientX, y: e.clientY }
+    if (tool === 'adjust' || !fileName || (e.target as HTMLElement).closest('button')) return
+    activeDabs.current = []; stroke.current = { id: e.pointerId, x: e.clientX, y: e.clientY, on: false }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+  const strokeUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    touches.current.delete(e.pointerId)
+    const t = tapAt.current; tapAt.current = null
+    const sc = scene.current, c = canvas.current
+    if (t && c && sc && tool === 'adjust' && tab === 'lens' && values.blur && !touches.current.size && Math.hypot(e.clientX - t.x, e.clientY - t.y) < 8) {
+      const rc = c.getBoundingClientRect(), u = (e.clientX - rc.left) / rc.width, v = (e.clientY - rc.top) / rc.height
+      if (u >= 0 && u < 1 && v >= 0 && v < 1) {
+        const next = { ...values, focus: Math.round(sc.depth[Math.floor(v * sc.h) * sc.w + Math.floor(u * sc.w)] * 100) }
+        setValues(next); commitHistory(next); notify('Focus moved')
+      }
+    }
+    const st = stroke.current
+    if (!st || st.id !== e.pointerId) return
+    if (!st.on) paintAt(st.x, st.y)
+    stroke.current = null; finishBrush()
   }
   const finishBrush = () => {
     if (!activeDabs.current.length) return
@@ -786,6 +873,19 @@ export default function App() {
     commitHistory(values, dabs.current)
     scheduleRender(values)
   }
+  // Android back: close the drawer first, then require a second press so edits are not lost by accident
+  const lastBack = useRef(0)
+  const onBack = useRef(() => {})
+  onBack.current = () => {
+    if (menuOpen) return setMenuOpen(false)
+    if (!fileName || Date.now() - lastBack.current < 2000) { NativeApp.exitApp(); return }
+    lastBack.current = Date.now(); notify('Press back again to exit')
+  }
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return
+    const sub = NativeApp.addListener('backButton', () => onBack.current())
+    return () => { sub.then(h => h.remove()) }
+  }, [])
   const resetAdjustments = () => { setValues(initial); setPreset('original'); commitHistory(initial) }
   const resetEdits = () => {
     const layer = retouchLayer.current
@@ -800,42 +900,78 @@ export default function App() {
     const next = presetTarget(p, values.smooth)
     setValues(next); setPreset(p.id); commitHistory(next)
   }
+  const autoEnhance = () => {
+    const img = imageRef.current; if (!img) return
+    const c = document.createElement('canvas'); c.width = c.height = 96
+    const g = c.getContext('2d', { willReadFrequently: true })!; g.drawImage(img, 0, 0, 96, 96)
+    const d = g.getImageData(0, 0, 96, 96).data, lum: number[] = []
+    let red = 0, blue = 0, green = 0, chroma = 0
+    for (let i = 0; i < d.length; i += 4) { lum.push(.2126 * d[i] + .7152 * d[i + 1] + .0722 * d[i + 2]); red += d[i]; green += d[i + 1]; blue += d[i + 2]; chroma += Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]) }
+    lum.sort((a, b) => a - b)
+    const at = (q: number) => lum[Math.floor(q * (lum.length - 1))]
+    const lim = (v: number, lo: number, hi: number) => Math.round(Math.max(lo, Math.min(hi, v)))
+    const next: Values = { ...values, brightness: lim((118 - at(.5)) * .25, -18, 18), contrast: lim((220 - at(.98) + at(.02)) * .15, 0, 20), shadows: at(.02) < 25 ? 14 : 4, highlights: at(.98) > 245 ? -18 : -5, warmth: lim((blue - red) / lum.length * .15 + 4, -10, 10), tint: lim((green - (red + blue) / 2) / lum.length * .12, -6, 6), vibrance: lim((75 - chroma / lum.length) * .35, 4, 24), clarity: lim((170 - at(.95) + at(.05)) * .12, 2, 14), sharpness: 14, smooth: Math.max(values.smooth, 28) }
+    setValues(next); setPreset(''); commitHistory(next); notify('Enhanced')
+  }
+  const beautifyFace = () => {
+    setTab('shape'); setTool('adjust')
+    if (!facePoints.current) return notify(analysis === 'loading' ? 'لسه بحلل الوجه…' : 'محتاج وجه واضح في الصورة')
+    const next: Values = { ...values, eyeSize: 25, slim: 20, eyeLight: 35, teeth: 40, lips: 20 }
+    setValues(next); setPreset(''); commitHistory(next)
+  }
+  const portraitBlur = () => {
+    const next: Values = { ...values, blur: 55, aperture: 75 }
+    setTab('lens'); setTool('adjust'); setValues(next); setPreset(''); commitHistory(next)
+  }
   const pct = (c: Control) => `${(((values[c.key] - c.min) / (c.max - c.min)) * 100).toFixed(1)}%`
-  const tabs: { id: Tab; label: string; icon: typeof Sparkles }[] = [{ id: 'portrait', label: 'البورتريه', icon: Sparkles }, { id: 'light', label: 'الإضاءة', icon: Aperture }, { id: 'color', label: 'الألوان', icon: Palette }, { id: 'detail', label: 'التفاصيل', icon: Focus }, { id: 'effects', label: 'تأثيرات', icon: Film }, { id: 'lens', label: 'بلور', icon: Focus }]
+  const tabs: { id: Tab; label: string; icon: typeof Sparkles }[] = [{ id: 'portrait', label: 'البورتريه', icon: Sparkles }, { id: 'light', label: 'Light', icon: Aperture }, { id: 'color', label: 'Color', icon: Palette }, { id: 'detail', label: 'Detail', icon: Focus }, { id: 'effects', label: 'Effects', icon: Film }, { id: 'lens', label: 'بلور', icon: Focus }, { id: 'shape', label: 'Shape', icon: Eye }]
   const activeTab = sections[tab]
   const stepBrushCursor = (e: React.PointerEvent<HTMLDivElement>) => {
     const cur = brushCursorRef.current
     if (cur) { const r = e.currentTarget.getBoundingClientRect(); cur.style.left = `${e.clientX - r.left}px`; cur.style.top = `${e.clientY - r.top}px`; cur.style.opacity = tool !== 'adjust' && fileName ? '1' : '0' }
-    if (tool !== 'adjust' && e.buttons === 1) brushAt(e)
+    const st = stroke.current
+    if (!st || st.id !== e.pointerId) return
+    if (!st.on) { if (Math.hypot(e.clientX - st.x, e.clientY - st.y) < 8) return; st.on = true; paintAt(st.x, st.y) }
+    brushAt(e)
   }
-  return <main className="app-shell">
-    <header className="topbar"><div className="brand"><div className="brand-icon"><WandSparkles size={21}/></div><div><strong>RETOUCH<span>.</span></strong><small>PORTRAIT STUDIO</small></div></div><div className="top-actions"><button className="menu-btn" aria-label="القائمة" aria-expanded={menuOpen} onClick={() => setMenuOpen(true)}><Menu size={19}/></button><label className="format-select"><span>صيغة</span><select value={format} onChange={e => setFormat(e.target.value as 'jpeg' | 'png')}><option value="jpeg">JPG</option><option value="png">PNG</option></select></label><button className="export" onClick={exportImage} disabled={!fileName || busy}><ArrowDownToLine size={17}/><span>{busy ? 'جاري التصدير…' : 'تصدير'}</span></button></div></header>
-    <section className="workspace">
-      <aside className="sidebar"><div className="side-heading"><div><h1>مساحة العمل</h1><p>رتوش احترافي، بتفاصيلك</p></div></div>
-        <div className="project-card"><div className="project-thumb">{fileName ? <img src={thumb} alt=""/> : <ImagePlus size={20}/>}</div><div className="project-meta"><strong>{fileName || 'مشروع جديد'}</strong><small>{fileName ? 'الصورة الأصلية' : 'ابدأ بصورة بورتريه'}</small></div><ChevronDown size={16} className="muted"/></div>
-        <div className="tool-tabs">{tabs.map(t => <button key={t.id} data-id={t.id} className={`tool-tab ${tab === t.id ? 'selected' : ''}`} onClick={() => { setTab(t.id); setTool('adjust') }}><t.icon size={18}/><span>{t.label}</span>{tab === t.id && <i/>}</button>)}</div>
-        <div className="presets"><div className="presets-head"><span>لوكات جاهزة</span><small>{preset && preset !== 'original' ? 'مطبّق ✓' : 'بضغطة واحدة'}</small></div><div className="presets-row">{PRESETS.map(p => <button key={p.id} disabled={!fileName} className={`preset-chip ${fileName && preset === p.id ? 'active' : ''}`} onClick={() => applyPreset(p)}>{p.label}</button>)}</div></div>
-        <div className="control-heading"><div><h2>{tool === 'heal' ? 'فرشاة إزالة العيوب' : tool === 'dodge' ? 'تفتيح موضعي' : tool === 'burn' ? 'تغميق موضعي' : tool === 'smooth' ? 'تنعيم يدوي' : tool === 'erase' ? 'ممحاة' : tool === 'blurAdd' ? 'زيادة البلور' : tool === 'blurErase' ? 'مسح البلور' : activeTab.title}</h2><p>{tool !== 'adjust' ? 'ارسم فوق الصورة — التأثير قابل للتعديل' : tab === 'portrait' ? (analysis === 'ready' ? 'القناع جاهز: الوجه كله، والعين والحواجب والشفايف محميين' : analysis === 'smart' ? 'تنعيم ذكي للبشرة — ملقتش وجه واضح في الصورة' : analysis === 'loading' ? 'جاري تحليل الوجه…' : analysis === 'error' ? 'تعذر التحليل — اضغط إعادة المحاولة' : activeTab.blurb) : activeTab.blurb}</p></div><div className="heading-actions">{tool === 'adjust' && tab === 'portrait' && <button className="analyze-button" disabled={!fileName || analysis === 'loading'} onClick={analyzeFace}><Sparkles size={14}/>{analysis === 'loading' ? 'جاري التحليل…' : analysis === 'ready' || analysis === 'smart' ? 'إعادة التحليل' : 'حلّل الوجه'}</button>}<button className="reset" onClick={resetAdjustments} disabled={!fileName}><RotateCcw size={15}/> إعادة</button></div></div>
-        {tool !== 'adjust' ? <><div className="slider-control"><div className="slider-label"><span>حجم الفرشاة</span><b>{brushSize}px</b></div><input type="range" min="8" max="80" value={brushSize} style={{ '--pct': `${((brushSize - 8) / 72) * 100}%` } as React.CSSProperties} onChange={e => setBrushSize(+e.target.value)} /></div><div className="slider-control"><div className="slider-label"><span>نعومة الحافة</span><b>{softness}%</b></div><input type="range" min="0" max="100" value={softness} style={{ '--pct': `${softness}%` } as React.CSSProperties} onChange={e => setSoftness(+e.target.value)} /></div>{tool !== 'heal' && <div className="slider-control"><div className="slider-label"><span>قوة التأثير</span><b>{brushStrength}%</b></div><input type="range" min="5" max="100" value={brushStrength} style={{ '--pct': `${((brushStrength - 5) / 95) * 100}%` } as React.CSSProperties} onChange={e => setBrushStrength(+e.target.value)} /></div>}</> : activeTab.controls.map(control => <div className="slider-control" key={control.key}><div className="slider-label"><div><span>{control.label}</span><small>{control.hint}</small></div><b>{values[control.key] > 0 ? '+' : ''}{values[control.key]}</b></div><input disabled={!fileName || (control.key === 'smooth' && analysis !== 'ready' && analysis !== 'smart')} type="range" min={control.min} max={control.max} value={values[control.key]} style={{ '--pct': pct(control) } as React.CSSProperties} onChange={e => set(control.key, +e.target.value)} onPointerUp={() => commitHistory()} onKeyUp={() => commitHistory()}/></div>)}
-        <div className="side-bottom"><div className="local-note"><span className="secure-dot"/><span>معالجة محلية — صورك على جهازك</span></div><button className="import-btn" onClick={() => input.current?.click()}><ImagePlus size={18}/>{fileName ? 'استبدال الصورة' : 'افتح صورة للبدء'}</button></div>
-      </aside>
-      <section className="canvas-area"><div className="canvas-toolbar"><div className="crumb"><span>مساحة العمل</span><b>/</b><strong>{fileName || 'رتوش جديد'}</strong></div><div className="canvas-actions" data-history-version={historyVersion}><button className="history-button" title="تراجع" aria-label="تراجع" onClick={undo} disabled={!fileName || historyIndex.current === 0}><Undo2 size={16}/></button><button className="history-button" title="إعادة" aria-label="إعادة" onClick={redo} disabled={!fileName || historyIndex.current >= history.current.length - 1}><Redo2 size={16}/></button><button className={`tool-button ${tool === 'heal' ? 'active' : ''}`} data-accent="heal" onClick={() => setTool(tool === 'heal' ? 'adjust' : 'heal')} title="رتوش موضعي"><Brush size={17}/><span>كلون ستامب</span></button><button className={`tool-button ${tool === 'dodge' ? 'active' : ''}`} data-accent="dodge" onClick={() => setTool(tool === 'dodge' ? 'adjust' : 'dodge')} title="تفتيح موضعي"><Sun size={17}/><span>تفتيح</span></button><button className={`tool-button ${tool === 'burn' ? 'active' : ''}`} data-accent="burn" onClick={() => setTool(tool === 'burn' ? 'adjust' : 'burn')} title="تغميق موضعي"><Moon size={17}/><span>تغميق</span></button>
-<span className="toolbar-sep"/>
-<button className={`tool-button in-drawer ${layerPanelOpen ? 'active' : ''}`} onClick={() => setLayerPanelOpen(v => !v)} aria-expanded={layerPanelOpen} disabled={!fileName} title="الطبقات"><Layers2 size={15}/><span>الطبقات</span></button>
-<button className="tool-button in-drawer" onClick={resetEdits} disabled={!fileName} title="إعادة ضبط الكل"><RotateCcw size={15}/><span>إعادة</span></button>
-</div></div>
-        <div ref={stageRef} className={`preview-stage ${fileName ? 'has-image' : ''}`} role="region" aria-label="معاينة الصورة" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); loadImage(e.dataTransfer.files[0]) }} onPointerDown={e => { if (tool !== 'adjust' && fileName) { activeDabs.current = []; e.currentTarget.setPointerCapture(e.pointerId); brushAt(e) } }} onPointerMove={stepBrushCursor} onPointerUp={finishBrush} onPointerCancel={finishBrush} onPointerLeave={() => { if (brushCursorRef.current) brushCursorRef.current.style.opacity = '0' }}><div className="checker"/><div className="empty-state" style={{ display: fileName ? 'none' : 'flex' }}><h2 className="hello">هنظبط أنهي صورة النهارده؟</h2><button className="upload-tile" onClick={() => input.current?.click()}><ImagePlus size={27}/><span>اختار صورة بورتريه</span><small>JPG · PNG · WEBP — المعالجة على جهازك</small></button><div className="drop-note">أو اسحب الصورة وأفلتها هنا</div></div><div ref={wrapRef} className="image-wrap" style={{ visibility: fileName ? 'visible' : 'hidden' }}><canvas ref={canvas} aria-label="معاينة الصورة بعد التعديل"/></div>{fileName && <div className="preview-chip"><Check size={13}/> معاينة مباشرة</div>}<div className="histogram-card" style={{ display: fileName ? 'block' : 'none' }} aria-hidden="true"><span>هيستوجرام</span><canvas ref={histRef} width={256} height={56}/></div><div className="brush-cursor" ref={brushCursorRef} style={{ width: brushSize * 2, height: brushSize * 2, display: fileName && tool !== 'adjust' ? 'block' : 'none' }}/><button className={`compare ${before ? 'pressed' : ''}`} disabled={!fileName} onPointerDown={e => { e.stopPropagation(); e.preventDefault(); setBefore(true) }} onPointerUp={e => { e.stopPropagation(); setBefore(false) }} onPointerLeave={() => setBefore(false)} onClick={e => e.stopPropagation()}><Eye size={16}/><span>{before ? 'قبل' : 'اضغط للمقارنة'}</span></button><div className="zoom-cluster" ref={clusterRef} style={{ display: fileName ? 'flex' : 'none' }}><button data-bound="min" aria-label="تصغير" onClick={() => zoomFromButton(1 / 1.3)}><Minus size={14}/></button><span className="zoom-pct" ref={zoomLabel} title="100% = ملاءمة الصورة للشاشة">100%</span><button data-bound="max" aria-label="تكبير" onClick={() => zoomFromButton(1.3)}><Plus size={14}/></button><span className="divider"/><button aria-label="ملاءمة الصورة للشاشة" title="رجوع للملاءمة (100%)" onClick={fitView}><Maximize size={13}/></button></div>{layerPanelOpen && <div className="layers-panel" onPointerDown={e => e.stopPropagation()}><div className="layers-panel-head"><strong>طبقات التعديل</strong><button onClick={() => setLayerPanelOpen(false)} aria-label="إغلاق الطبقات">×</button></div>{([['adjustments', 'تعديلات الصورة'], ['clone', 'إزالة العيوب'], ['dodge', 'تفتيح موضعي'], ['burn', 'تغميق موضعي']] as const).map(([id, label]) => <div className="layer-row" key={id}><span className="layer-dot"/><span>{label}</span><button aria-label={`${layerEnabled[id] ? 'إخفاء' : 'إظهار'} ${label}`} aria-pressed={layerEnabled[id]} onClick={() => setLayerEnabled(v => ({ ...v, [id]: !v[id] }))}><Eye size={15}/></button></div>)}</div>}</div>
-        <div className="bottom-bar">
-          <div className="zoom">
-            <span>ملاءمة</span><span className="divider"/>
-            <span>{imgDims ? `${imgDims.w} × ${imgDims.h}` : '—'}</span>
-          </div>
-        </div>
-      </section>
+  const control = activeTab.controls.find(c => c.key === activeKey) ?? activeTab.controls[0]
+  const brushes = [['heal', 'Heal', Sparkles], ['smooth', 'تنعيم', Brush], ['dodge', 'Dodge', Sun], ['burn', 'Burn', Moon], ['blurAdd', 'Add Blur', Aperture], ['blurErase', 'Unblur', Focus], ['erase', 'Eraser', RotateCcw]] as const
+  const slider = (label: string, value: number, min: number, max: number, onChange: (v: number) => void, onDone?: () => void) => <div className="st-slider" key={label}><div><span>{label}</span><b>{value > 0 && min < 0 ? '+' : ''}{value}</b></div><input type="range" aria-label={label} min={min} max={max} value={value} disabled={!fileName} style={{ '--pct': `${(value - min) / (max - min) * 100}%` } as React.CSSProperties} onChange={e => onChange(+e.target.value)} onPointerUp={onDone} onKeyUp={onDone} /></div>
+
+  return <main onClickCapture={e => { if ((e.target as HTMLElement).closest('button')) tap() }} className="app-shell studio" style={{ '--photo': thumb && fileName ? `url("${thumb}")` : 'none' } as React.CSSProperties}>
+    <header className="st-top">
+      <button aria-label="Menu" onClick={() => setMenuOpen(true)}><Menu size={19}/></button>
+      <div className="st-history" data-history-version={historyVersion}><button aria-label="Undo" onClick={undo} disabled={!fileName || historyIndex.current === 0}><Undo2 size={17}/></button><button aria-label="Redo" onClick={redo} disabled={!fileName || historyIndex.current >= history.current.length - 1}><Redo2 size={17}/></button></div>
+      <button className="st-save" onClick={exportImage} disabled={!fileName || busy}><ArrowDownToLine size={16}/>{busy ? 'Saving…' : 'Export'}</button>
+    </header>
+    <div ref={stageRef} className={`preview-stage ${fileName ? 'has-image' : ''}`} role="region" aria-label="معاينة الصورة" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); loadImage(e.dataTransfer.files[0]) }} onPointerDown={strokeDown} onPointerMove={stepBrushCursor} onPointerUp={strokeUp} onPointerCancel={e => { touches.current.delete(e.pointerId); cancelStroke() }} onPointerLeave={() => { if (brushCursorRef.current) brushCursorRef.current.style.opacity = '0' }}><div className="checker"/><div className="empty-state" style={{ display: fileName ? 'none' : 'flex' }}><h2 className="hello">Make it iconic.</h2><button className="upload-tile" onClick={() => input.current?.click()}><ImagePlus size={27}/><span>Choose a portrait</span><small>JPG · PNG · WEBP — Edited on your device</small></button><div className="drop-note">or drop a photo here</div></div><div ref={wrapRef} className="image-wrap" style={{ visibility: fileName ? 'visible' : 'hidden' }}><canvas ref={canvas} aria-label="معاينة الصورة بعد التعديل"/></div>{fileName && <div className="preview-chip"><Check size={13}/> Live</div>}<div className="histogram-card" style={{ display: fileName ? 'block' : 'none' }} aria-hidden="true"><span>هيستوجرام</span><canvas ref={histRef} width={256} height={56}/></div><div className="brush-cursor" ref={brushCursorRef} style={{ width: brushSize * 2, height: brushSize * 2, display: fileName && tool !== 'adjust' ? 'block' : 'none' }}/><button className={`compare ${before ? 'pressed' : ''}`} disabled={!fileName} onPointerDown={e => { e.stopPropagation(); e.preventDefault(); setBefore(true) }} onPointerUp={e => { e.stopPropagation(); setBefore(false) }} onPointerLeave={() => setBefore(false)} onClick={e => e.stopPropagation()}><Eye size={16}/><span>{before ? 'Before' : 'Hold to compare'}</span></button><div className="zoom-cluster" ref={clusterRef} style={{ display: fileName ? 'flex' : 'none' }}><button data-bound="min" aria-label="تصغير" onClick={() => zoomFromButton(1 / 1.3)}><Minus size={14}/></button><span className="zoom-pct" ref={zoomLabel} title="100% = ملاءمة الصورة للشاشة">100%</span><button data-bound="max" aria-label="تكبير" onClick={() => zoomFromButton(1.3)}><Plus size={14}/></button><span className="divider"/><button aria-label="ملاءمة الصورة للشاشة" title="رجوع للملاءمة (100%)" onClick={fitView}><Maximize size={13}/></button></div>{layerPanelOpen && <div className="layers-panel" onPointerDown={e => e.stopPropagation()}><div className="layers-panel-head"><strong>طبقات التعديل</strong><button onClick={() => setLayerPanelOpen(false)} aria-label="Close Layers">×</button></div>{([['adjustments', 'تعديلات الصورة'], ['clone', 'إزالة العيوب'], ['dodge', 'Dodge موضعي'], ['burn', 'Burn موضعي']] as const).map(([id, label]) => <div className="layer-row" key={id}><span className="layer-dot"/><span>{label}</span><button aria-label={`${layerEnabled[id] ? 'إخفاء' : 'إظهار'} ${label}`} aria-pressed={layerEnabled[id]} onClick={() => setLayerEnabled(v => ({ ...v, [id]: !v[id] }))}><Eye size={15}/></button></div>)}</div>}</div>
+    <div className="st-float">
+      {fileName && <h1>{tool !== 'adjust' ? 'Brush' : activeTab.title}</h1>}
+      {fileName && <div className="st-magic"><button onClick={autoEnhance}><WandSparkles size={16}/>Auto</button><button onClick={beautifyFace}><Eye size={16}/>Face</button><button onClick={portraitBlur}><Aperture size={16}/>Portrait Blur</button></div>}
+    </div>
+    <section className="st-sheet">
+      {tool !== 'adjust' ? <>
+        <div className="st-chips">{brushes.map(([id, label, Icon]) => <button key={id} className={tool === id ? 'on' : ''} onClick={() => setTool(id)}><Icon size={15}/>{label}</button>)}</div>
+        {slider('Size', brushSize, 8, 80, setBrushSize)}
+        {tool !== 'heal' && slider('Strength', brushStrength, 5, 100, setBrushStrength)}
+        {slider('Feather', softness, 0, 100, setSoftness)}
+      </> : <>
+        {tab === 'portrait' && <>
+          <div className="st-looks">{PRESETS.map(p => <button key={p.id} disabled={!fileName} className={fileName && preset === p.id ? 'on' : ''} onClick={() => applyPreset(p)}><i data-look={p.id}/><span>{p.label}</span></button>)}</div>
+          {analysis === 'error' && <button className="st-retry" onClick={analyzeFace}>تعذر تحليل الوجه — حاول تاني</button>}
+        </>}
+        {tab === 'lens' && <div className="lens-row">{['Round', 'Hexa', 'Cine', 'Swirl'].map((name, i) => <button key={name} disabled={!fileName} className={values.lens === i ? 'on' : ''} onClick={() => { const next = { ...values, lens: i, blur: values.blur || 55 }; setValues(next); setPreset(''); commitHistory(next) }}><i data-lens={i}/>{name}</button>)}</div>}
+        {activeTab.controls.length > 1 && <div className="st-chips">{activeTab.controls.map(c => <button key={c.key} className={control.key === c.key ? 'on' : ''} onClick={() => setActiveKey(c.key)}>{c.label}{values[c.key] !== initial[c.key] && <i/>}</button>)}</div>}
+        {slider(control.label, values[control.key], control.min, control.max, v => set(control.key, v), () => commitHistory())}
+      </>}
+      <nav className="st-dock">
+        {tabs.map(t => <button key={t.id} className={tool === 'adjust' && tab === t.id ? 'on' : ''} onClick={() => { setTab(t.id); setTool('adjust') }}>{tool === 'adjust' && tab === t.id && <motion.em layoutId="dock" className="dock-pill" transition={{ type: 'spring', stiffness: 420, damping: 32 }}/>}<t.icon size={20}/>{t.label}</button>)}
+        <button className={tool !== 'adjust' ? 'on' : ''} onClick={() => setTool('heal')}><Brush size={20}/>Brush</button>
+      </nav>
     </section>
-    {menuOpen && <div className="drawer-backdrop" onClick={() => setMenuOpen(false)}><nav className="drawer" onClick={e => e.stopPropagation()}><div className="drawer-head"><strong>الأدوات</strong><button onClick={() => setMenuOpen(false)} aria-label="إغلاق">×</button></div>
-      <div className="drawer-grid">{tabs.map(t => <button key={t.id} className={tool === 'adjust' && tab === t.id ? 'on' : ''} onClick={() => { setTab(t.id); setTool('adjust'); setMenuOpen(false) }}><t.icon size={20}/>{t.label}</button>)}{([['heal', 'كلون ستامب', Brush], ['dodge', 'تفتيح', Sun], ['burn', 'تغميق', Moon], ['smooth', 'فرشة تنعيم', Sparkles], ['erase', 'ممحاة', Brush], ['blurAdd', 'زود بلور', Aperture], ['blurErase', 'امسح بلور', Focus]] as const).map(([id, label, Icon]) => <button key={id} className={tool === id ? 'on' : ''} onClick={() => { setTool(id); setMenuOpen(false) }}><Icon size={20}/>{label}</button>)}</div>
-      <button onClick={() => { setMenuOpen(false); input.current?.click() }}><ImagePlus size={18}/>{fileName ? 'استبدال الصورة' : 'افتح صورة'}</button><button disabled={!fileName} onClick={() => { setMenuOpen(false); setLayerPanelOpen(true) }}><Layers2 size={18}/>الطبقات</button><button disabled={!fileName} onClick={() => { setMenuOpen(false); resetEdits() }}><RotateCcw size={18}/>إعادة ضبط الكل</button><label>صيغة التصدير<select value={format} onChange={e => setFormat(e.target.value as 'jpeg' | 'png')}><option value="jpeg">JPG</option><option value="png">PNG</option></select></label></nav></div>}
+    {menuOpen && <div className="drawer-backdrop" onClick={() => setMenuOpen(false)}><nav className="drawer" onClick={e => e.stopPropagation()}><div className="drawer-head"><strong>Tools</strong><button onClick={() => setMenuOpen(false)} aria-label="Close">×</button></div>
+      <div className="drawer-grid">{tabs.map(t => <button key={t.id} className={tool === 'adjust' && tab === t.id ? 'on' : ''} onClick={() => { setTab(t.id); setTool('adjust'); setMenuOpen(false) }}><t.icon size={20}/>{t.label}</button>)}{([['heal', 'Heal', Brush], ['dodge', 'Dodge', Sun], ['burn', 'Burn', Moon], ['smooth', 'Smooth', Sparkles], ['erase', 'Eraser', Brush], ['blurAdd', 'Add Blur', Aperture], ['blurErase', 'Unblur', Focus]] as const).map(([id, label, Icon]) => <button key={id} className={tool === id ? 'on' : ''} onClick={() => { setTool(id); setMenuOpen(false) }}><Icon size={20}/>{label}</button>)}</div>
+      <button onClick={() => { setMenuOpen(false); input.current?.click() }}><ImagePlus size={18}/>{fileName ? 'Replace photo' : 'Open photo'}</button><button disabled={!fileName} onClick={() => { setMenuOpen(false); setLayerPanelOpen(true) }}><Layers2 size={18}/>Layers</button><button disabled={!fileName} onClick={() => { setMenuOpen(false); resetEdits() }}><RotateCcw size={18}/>Reset all</button><label>Format<select value={format} onChange={e => setFormat(e.target.value as 'jpeg' | 'png')}><option value="jpeg">JPG</option><option value="png">PNG</option></select></label></nav></div>}
     <input ref={input} type="file" accept="image/*,.heic,.heif" hidden onChange={e => { loadImage(e.target.files?.[0]); e.target.value = '' }}/>{toast && <div className="toast"><Check size={16}/>{toast}</div>}
   </main>
 }
